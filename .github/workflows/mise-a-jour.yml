@@ -1,0 +1,348 @@
+# .github/workflows/mise-a-jour.yml
+# Chaque nuit : si NetBird a publié une version, la renommer, la compiler,
+# l'essayer sur de vraies machines, la signer puis la publier. Tes appareils
+# s'y mettent à jour tout seuls. Si une étape échoue, rien n'est publié.
+#
+# Coût : nul tant que le dépôt est public. La planification est voulue : c'est
+# elle qui rend les mises à jour automatiques (environ 10 s quand rien n'a changé).
+name: Mise à jour automatique
+
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+    inputs:
+      forcer:
+        description: Recompiler même si la version est déjà publiée
+        type: boolean
+        default: false
+
+concurrency:
+  group: mise-a-jour
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  AMONT: netbirdio/netbird
+  LDFLAGS_VERSION: github.com/netbirdio/netbird/version.version
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verifier:
+    name: Chercher une nouvelle version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      construire: ${{ steps.v.outputs.construire }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCER: ${{ inputs.forcer }}
+        run: |
+          tag=$(gh api "repos/$AMONT/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Version inattendue : $tag"; exit 1; }
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          if [[ "$FORCER" != true ]] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null | grep -qx false; then
+            echo "construire=non" >> "$GITHUB_OUTPUT"
+            echo "Souterrain ${tag#v} est déjà publié." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "construire=oui" >> "$GITHUB_OUTPUT"
+            echo "Nouvelle version à construire : ${tag#v}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  windows-linux:
+    name: Compiler Windows et Linux
+    needs: verifier
+    if: needs.verifier.outputs.construire == 'oui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.verifier.outputs.version }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Récupérer et renommer NetBird
+        run: |
+          git clone --depth 1 -b "v$VERSION" "https://github.com/$AMONT.git" src
+          python3 outils/renommer_bureau.py src "$GITHUB_REPOSITORY"
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+      - name: Installer les outils
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q nsis gcc-mingw-w64-x86-64 libgtk-4-dev libwebkitgtk-6.0-dev libsoup-3.0-dev
+          npm install -g pnpm@11
+          cd src
+          go install "github.com/wailsapp/wails/v3/cmd/wails3@$(go list -m -f '{{.Version}}' github.com/wailsapp/wails/v3)"
+          go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@b66839b
+      - name: Compiler l'interface
+        working-directory: src/client/ui
+        run: |
+          wails3 generate bindings -clean=true -ts
+          cd frontend
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Compiler pour Windows
+        working-directory: src
+        env:
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          IFS=. read -r majeur mineur correctif <<< "$VERSION"
+          infos() {
+            goversioninfo -64 -icon client/ui/build/windows/icon.ico -manifest "$1" \
+              -product-name Souterrain -copyright "Version modifiée de NetBird, (c) NetBird GmbH" \
+              -ver-major "$majeur" -ver-minor "$mineur" -ver-patch "$correctif" -ver-build 0 \
+              -file-version "$VERSION.0" -product-version "$VERSION.0" -o "$2"
+          }
+          infos client/manifest.xml client/resources_windows_amd64.syso
+          infos client/ui/build/windows/wails.exe.manifest client/ui/resources_windows_amd64.syso
+          mkdir -p ../win
+          CGO_ENABLED=0 go build -trimpath -tags load_wgnt_from_rsrc \
+            -ldflags "-s -w -X $LDFLAGS_VERSION=$VERSION" -o ../win/souterrain.exe ./client
+          CGO_ENABLED=1 CC=x86_64-w64-mingw32-gcc go build -trimpath -tags production \
+            -ldflags "-s -w -H windowsgui -X $LDFLAGS_VERSION=$VERSION" -o ../win/souterrain-ui.exe ./client/ui
+      - name: Créer l'installateur Windows
+        run: |
+          curl -fsSL -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
+          echo "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51  wintun.zip" | sha256sum -c
+          unzip -q -j wintun.zip wintun/bin/amd64/wintun.dll -d win
+          wails3 generate webview2bootstrapper -dir win
+          cp src/client/ui/build/windows/icon.ico src/client/ui/build/banner.bmp win/
+          cp src/LICENSE win/LICENCE.txt
+          mkdir -p sortie
+          makensis -V2 "-DVERSION=$VERSION" "-DSOURCE=$PWD/win" \
+            "-DSORTIE=$PWD/sortie/souterrain_installer_${VERSION}_windows_amd64.exe" installateur/windows/souterrain.nsi
+      - name: Compiler pour Linux (Raspberry Pi, Debian, NAS)
+        working-directory: src
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for cible in amd64 arm64 armv7; do
+            export GOOS=linux GOARCH="${cible/armv7/arm}" GOARM=7
+            mkdir -p "../lin/$cible"
+            go build -trimpath -tags load_wgnt_from_rsrc \
+              -ldflags "-s -w -X $LDFLAGS_VERSION=$VERSION" -o "../lin/$cible/souterrain" ./client
+            go build -trimpath -ldflags "-s -w -X main.depot=$GITHUB_REPOSITORY" \
+              -o "../lin/$cible/souterrain-maj" ./client/cmd/souterrain-maj
+            cp LICENSE "../lin/$cible/LICENCE.txt"
+            tar -C "../lin/$cible" -czf "../sortie/souterrain_${VERSION}_linux_$cible.tar.gz" souterrain souterrain-maj LICENCE.txt
+          done
+      - name: Essayer sous Linux
+        run: |
+          sudo install -m 755 lin/amd64/souterrain /usr/local/bin/souterrain
+          test "$(souterrain version)" = "$VERSION"
+          sudo souterrain service install
+          sudo souterrain service start
+          sleep 10
+          sudo souterrain service status 2>&1 | grep Running
+          sudo souterrain service restart
+          sleep 5
+          sudo souterrain service status 2>&1 | grep Running
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-linux
+          path: sortie/
+          retention-days: 1
+
+  essai-windows:
+    name: Essayer sous Windows
+    needs: [verifier, windows-linux]
+    runs-on: windows-2022
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      VERSION: ${{ needs.verifier.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Installer, réinstaller par-dessus, désinstaller
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh run download $env:GITHUB_RUN_ID --repo $env:GITHUB_REPOSITORY --name windows-linux --dir sortie
+          $exe = (Resolve-Path "sortie/souterrain_installer_$($env:VERSION)_windows_amd64.exe").Path
+          $prog = 'C:\Program Files\Souterrain\souterrain.exe'
+          foreach ($tour in 'installation', 'mise à jour') {
+            $p = Start-Process $exe -ArgumentList '/S' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "$tour : code $($p.ExitCode)" }
+            Start-Sleep 10
+            $etat = (Get-Service Souterrain).Status
+            if ($etat -ne 'Running') { throw "$tour : service $etat" }
+            $v = (& $prog version).Trim()
+            if ($v -ne $env:VERSION) { throw "$tour : version $v" }
+            Write-Host "$tour : correcte ($v)"
+          }
+          if (-not (Test-Path 'C:\Program Files\Souterrain\souterrain-ui.exe')) { throw 'interface absente' }
+          Start-Process 'C:\Program Files\Souterrain\desinstaller.exe' -ArgumentList '/S' -Wait
+          Start-Sleep 15
+          if (Get-Service Souterrain -ErrorAction SilentlyContinue) { throw 'service encore présent' }
+
+  mac:
+    name: Compiler et essayer macOS
+    needs: verifier
+    if: needs.verifier.outputs.construire == 'oui'
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.verifier.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Récupérer et renommer NetBird
+        run: |
+          git clone --depth 1 -b "v$VERSION" "https://github.com/$AMONT.git" src
+          python3 outils/renommer_bureau.py src "$GITHUB_REPOSITORY"
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+      - name: Compiler
+        working-directory: src
+        run: |
+          npm install -g pnpm@11
+          go install "github.com/wailsapp/wails/v3/cmd/wails3@$(go list -m -f '{{.Version}}' github.com/wailsapp/wails/v3)"
+          (cd client/ui && wails3 generate bindings -clean=true -ts && cd frontend && pnpm install --frozen-lockfile && pnpm build)
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOARCH=$arch go build -trimpath -tags load_wgnt_from_rsrc \
+              -ldflags "-s -w -X $LDFLAGS_VERSION=$VERSION" -o "../cli-$arch" ./client
+            CGO_ENABLED=1 GOARCH=$arch go build -trimpath -tags production \
+              -ldflags "-s -w -X $LDFLAGS_VERSION=$VERSION" -o "../ui-$arch" ./client/ui
+          done
+      - name: Créer le paquet
+        run: |
+          app=racine/Applications/Souterrain.app/Contents
+          mkdir -p "$app/MacOS" "$app/Resources" sortie
+          lipo -create cli-amd64 cli-arm64 -output "$app/MacOS/souterrain"
+          lipo -create ui-amd64 ui-arm64 -output "$app/MacOS/souterrain-ui"
+          cp src/client/ui/build/darwin/icons.icns "$app/Resources/"
+          cp src/LICENSE "$app/Resources/LICENCE.txt"
+          cp src/client/ui/build/darwin/Info.plist "$app/Info.plist"
+          pb() { /usr/libexec/PlistBuddy -c "$1" "$app/Info.plist"; }
+          pb "Set :CFBundleVersion $VERSION"
+          pb "Set :CFBundleShortVersionString $VERSION"
+          pb "Set :LSMinimumSystemVersion 11.0"
+          pb "Delete :CFBundleIconName" || true
+          codesign --force --sign - "$app/MacOS/souterrain"
+          codesign --force --sign - racine/Applications/Souterrain.app
+          chmod +x installateur/mac/preinstall installateur/mac/postinstall
+          mkdir scripts && cp installateur/mac/preinstall installateur/mac/postinstall scripts/
+          pkgbuild --root racine --component-plist installateur/mac/composant.plist --scripts scripts \
+            --identifier fr.crix64.souterrain.client --version "$VERSION" --install-location / \
+            "sortie/souterrain_${VERSION}_darwin_amd64.pkg"
+          # Même paquet universel sous les deux noms attendus par la mise à jour.
+          cp "sortie/souterrain_${VERSION}_darwin_amd64.pkg" "sortie/souterrain_${VERSION}_darwin_arm64.pkg"
+      - name: Installer puis réinstaller par-dessus
+        run: |
+          for tour in 1 2; do
+            sudo installer -pkg "sortie/souterrain_${VERSION}_darwin_arm64.pkg" -target /
+            sleep 10
+            test "$(/usr/local/bin/souterrain version)" = "$VERSION"
+            sudo /usr/local/bin/souterrain service status 2>&1 | grep Running
+            echo "Essai $tour réussi"
+          done
+          pkgutil --pkg-info fr.crix64.souterrain.client
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mac
+          path: sortie/
+          retention-days: 1
+
+  publier:
+    name: Signer et publier
+    needs: [verifier, windows-linux, essai-windows, mac]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    env:
+      VERSION: ${{ needs.verifier.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: main
+      - run: git clone --depth 1 -b "v$VERSION" "https://github.com/$AMONT.git" "$RUNNER_TEMP/src"
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: ${{ runner.temp }}/src/go.mod
+          cache: false
+      - name: Compiler l'outil de signature
+        run: cd "$RUNNER_TEMP/src" && go build -o "$RUNNER_TEMP/signer" ./client/cmd/signer
+      - name: Rassembler les fichiers
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name windows-linux --dir "$RUNNER_TEMP/f"
+          gh run download "$GITHUB_RUN_ID" --name mac --dir "$RUNNER_TEMP/f"
+          ls -la "$RUNNER_TEMP/f"
+          test "$(find "$RUNNER_TEMP/f" -type f | wc -l)" = 6
+      - name: Signer et contrôler les signatures
+        env:
+          CLE_SIGNATURE: ${{ secrets.CLE_SIGNATURE }}
+        run: |
+          [ -n "$CLE_SIGNATURE" ] || { echo "::error::Secret CLE_SIGNATURE absent : relance initialiser.ps1"; exit 1; }
+          umask 077
+          printf '%s\n' "$CLE_SIGNATURE" > "$RUNNER_TEMP/cle.pem"
+          trap 'rm -f "$RUNNER_TEMP/cle.pem"' EXIT
+          cles=signatures/keys
+          "$RUNNER_TEMP/signer" verify-artifact-key --artifact-key-file $cles/artifact-key-pub.pem \
+            --root-key-file cles/root-pub.pem --signature-file $cles/artifact-key-pub.pem.sig \
+            --revocation-file $cles/revocation-list.json
+          mkdir -p "signatures/tag/v$VERSION"
+          for f in "$RUNNER_TEMP"/f/*; do
+            "$RUNNER_TEMP/signer" sign-artifact --artifact-key-file "$RUNNER_TEMP/cle.pem" --artifact-file "$f"
+            "$RUNNER_TEMP/signer" verify-artifact --artifact-public-key-file $cles/artifact-key-pub.pem \
+              --artifact-file "$f" --signature-file "$f.sig"
+            mv "$f.sig" "signatures/tag/v$VERSION/"
+          done
+          chmod 644 "signatures/tag/v$VERSION"/*
+      - name: Publier
+        run: |
+          printf '%s' "$VERSION" > "$RUNNER_TEMP/version"
+          sed "s#@DEPOT@#$GITHUB_REPOSITORY#" installateur/linux/installer.sh > "$RUNNER_TEMP/installer.sh"
+
+          # 1. Les signatures d'abord : un appareil ne doit jamais voir une
+          #    version dont la signature n'est pas encore en ligne.
+          git config user.name "Souterrain (automate)"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add signatures
+          git diff --cached --quiet || git commit -m "Signatures de la version $VERSION"
+          for essai in 1 2 3; do
+            git pull --rebase origin main && git push origin main && break
+            [ "$essai" -lt 3 ] || exit 1
+            sleep 5
+          done
+
+          # 2. Puis la version, d'un seul coup.
+          gh release delete "v$VERSION" --yes --cleanup-tag 2>/dev/null || true
+          {
+            echo "Souterrain $VERSION, d'après [NetBird $VERSION](https://github.com/$AMONT/releases/tag/v$VERSION)."
+            echo
+            echo "- **Windows** : \`souterrain_installer_${VERSION}_windows_amd64.exe\`"
+            echo "- **Mac Intel** : \`souterrain_${VERSION}_darwin_amd64.pkg\`"
+            echo "- **NAS et Raspberry Pi** : \`curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/installer.sh | sudo sh\`"
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "v$VERSION" --draft --target main --title "Souterrain $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/f/* "$RUNNER_TEMP/version" "$RUNNER_TEMP/installer.sh"
+          gh release edit "v$VERSION" --draft=false --latest

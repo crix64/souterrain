@@ -1,0 +1,160 @@
+# .github/workflows/iphone.yml
+# Chaque nuit : si l'appli iPhone de NetBird a changé, la renommer et l'envoyer
+# sur TestFlight. Une version TestFlight expire après 90 jours : elle est donc
+# aussi renvoyée tous les 70 jours, même sans nouveauté.
+#
+# Inactif tant que le secret ASC_CLE_P8 n'existe pas (voir README, partie iPhone).
+# Coût : nul tant que le dépôt est public.
+name: iPhone (TestFlight)
+
+on:
+  schedule:
+    - cron: "47 2 * * *"
+  workflow_dispatch:
+    inputs:
+      forcer:
+        description: Renvoyer l'appli même sans nouveauté
+        type: boolean
+        default: false
+
+concurrency:
+  group: iphone
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  AMONT: netbirdio/ios-client
+
+jobs:
+  verifier:
+    name: Chercher une nouvelle version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      construire: ${{ steps.v.outputs.construire }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - id: v
+        env:
+          PRET: ${{ secrets.ASC_CLE_P8 != '' }}
+          FORCER: ${{ inputs.forcer }}
+        run: |
+          tag=$(git ls-remote --tags --refs "https://github.com/$AMONT.git" 'v*' | sed 's#.*refs/tags/##' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          [ -n "$tag" ] || { echo "::error::Aucune version trouvée"; exit 1; }
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          derniere=$(jq -r '.version // ""' iphone/etat.json)
+          date=$(jq -r '.date // "2000-01-01"' iphone/etat.json)
+          age=$(( ($(date +%s) - $(date -d "$date" +%s)) / 86400 ))
+          if [ "$PRET" != true ]; then
+            echo "construire=non" >> "$GITHUB_OUTPUT"
+            echo "Partie iPhone non configurée : voir le README." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$FORCER" = true ] || [ "$tag" != "v$derniere" ] || [ "$age" -ge 70 ]; then
+            echo "construire=oui" >> "$GITHUB_OUTPUT"
+          else
+            echo "construire=non" >> "$GITHUB_OUTPUT"
+            echo "Appli ${tag#v} déjà envoyée il y a $age jours." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  testflight:
+    name: Compiler et envoyer
+    needs: verifier
+    if: needs.verifier.outputs.construire == 'oui'
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.verifier.outputs.version }}
+      EQUIPE: 56A99AKXW3
+      ASC_CLE_ID: ${{ secrets.ASC_CLE_ID }}
+      ASC_EMETTEUR: ${{ secrets.ASC_EMETTEUR }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: main
+      - name: Choisir Xcode 26
+        run: |
+          x=/Applications/Xcode_26.1.1.app
+          [ -d "$x" ] || x=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort -V | tail -1)
+          sudo xcode-select -s "$x/Contents/Developer"
+          xcodebuild -version
+      - name: Récupérer l'appli
+        run: |
+          git clone -b "v$VERSION" --depth 1 "https://github.com/$AMONT.git" src
+          cd src
+          # Le script de compilation lit l'historique du sous-module pour sa version.
+          git submodule update --init
+          git -C netbird-core fetch --tags --quiet
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: src/netbird-core/go.mod
+          cache-dependency-path: src/netbird-core/go.sum
+      - name: Compiler le moteur réseau
+        working-directory: src
+        run: ./build-go-lib.sh
+      - name: Renommer
+        env:
+          CHIFFREMENT: ${{ vars.CHIFFREMENT_NON_EXEMPT }}
+        run: |
+          python3 outils/renommer_iphone.py src
+          # Ta réponse à la question d'Apple sur le chiffrement, si tu l'as donnée.
+          case "$CHIFFREMENT" in
+            oui) plutil -insert ITSAppUsesNonExemptEncryption -bool true src/NetBird/Info.plist ;;
+            non) plutil -insert ITSAppUsesNonExemptEncryption -bool false src/NetBird/Info.plist ;;
+          esac
+      - name: Compiler l'appli sans signature
+        working-directory: src
+        run: |
+          xcodebuild archive -project NetBird.xcodeproj -scheme NetBird \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/S.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$(date -u +%Y%m%d%H%M)"
+      - name: Inscrire les autorisations
+        working-directory: src
+        run: |
+          # Sans signature, l'archive perd ses autorisations (VPN, groupe partagé).
+          # On les y inscrit, puis l'export refait la vraie signature Apple.
+          app=$(find "$RUNNER_TEMP/S.xcarchive/Products/Applications" -maxdepth 1 -name "*.app")
+          signer() { codesign --force --sign - --generate-entitlement-der --entitlements "$2" "$1"; }
+          for ext in "$app"/PlugIns/*.appex; do
+            case "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$ext/Info.plist")" in
+              *.NetbirdNetworkExtension) signer "$ext" NetbirdNetworkExtension/NetbirdNetworkExtension.entitlements ;;
+              *.NetBirdWidgetExtension) signer "$ext" NetBirdWidgetExtension/NetBirdWidgetExtension.entitlements ;;
+              *) echo "::error::Extension inconnue : $ext"; exit 1 ;;
+            esac
+          done
+          signer "$app" NetBird/NetBird.entitlements
+          codesign -d --entitlements - "$app"
+      - name: Signer et envoyer sur TestFlight
+        env:
+          ASC_CLE_P8: ${{ secrets.ASC_CLE_P8 }}
+        run: |
+          cle="$RUNNER_TEMP/AuthKey_$ASC_CLE_ID.p8"
+          trap 'rm -f "$cle"' EXIT
+          (umask 077; printf '%s\n' "$ASC_CLE_P8" > "$cle")
+          plutil -create xml1 options.plist
+          plutil -insert method -string app-store-connect options.plist
+          plutil -insert destination -string upload options.plist
+          plutil -insert signingStyle -string automatic options.plist
+          plutil -insert teamID -string "$EQUIPE" options.plist
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/S.xcarchive" -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist options.plist -allowProvisioningUpdates \
+            -authenticationKeyPath "$cle" -authenticationKeyID "$ASC_CLE_ID" -authenticationKeyIssuerID "$ASC_EMETTEUR"
+      - name: Noter la version envoyée
+        run: |
+          jq -n --arg v "$VERSION" --arg d "$(date -u +%F)" '{version: $v, date: $d}' > iphone/etat.json
+          git config user.name "Souterrain (automate)"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add iphone/etat.json
+          git commit -m "Appli iPhone $VERSION envoyée sur TestFlight"
+          for essai in 1 2 3; do
+            git pull --rebase origin main && git push origin main && break
+            [ "$essai" -lt 3 ] || exit 1
+            sleep 5
+          done

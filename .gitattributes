@@ -1,0 +1,5 @@
+# Les clés et signatures doivent rester identiques à l'octet près.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.pem -text
+signatures/** -text

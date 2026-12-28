@@ -1,0 +1,6 @@
+# Clés privées : ne doivent JAMAIS être publiées.
+*-privee.pem
+AuthKey_*.p8
+# Outil local, inutile en ligne.
+outils/signer.exe
+__pycache__/

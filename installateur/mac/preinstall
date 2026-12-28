@@ -1,0 +1,10 @@
+#!/bin/sh
+# installateur/mac/preinstall
+# Arrête la version en place avant de remplacer ses fichiers.
+BIN=/Applications/Souterrain.app/Contents/MacOS/souterrain
+pkill -x souterrain-ui 2>/dev/null
+if [ -x "$BIN" ]; then
+    "$BIN" service stop 2>/dev/null
+    "$BIN" service uninstall 2>/dev/null
+fi
+exit 0
